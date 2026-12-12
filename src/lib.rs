@@ -35,6 +35,11 @@ use crate::paging::{
 	init_physical_memory,
 	init_virtual_memory,
 };
+pub use crate::paging::{
+	MemoryRights,
+	MemorySpace,
+	layout as memory_layout,
+};
 pub use crate::shell::shell_loop;
 pub use crate::vga::_print;
 

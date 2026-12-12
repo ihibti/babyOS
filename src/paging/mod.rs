@@ -46,11 +46,16 @@
 //! [FrameAllocator]: self::pmm::FrameAllocator
 //! [PagePointer]: self::paging::PagePointer
 
+pub mod layout;
 mod multiboot;
 pub mod page_directory;
 pub mod page_fault;
 pub mod pmm;
 
+pub use self::layout::{
+	MemoryRights,
+	MemorySpace,
+};
 use self::multiboot::MemoryMapEntry;
 pub use self::multiboot::{
 	GRUB_MULTIBOOT_MAGIC,

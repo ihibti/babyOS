@@ -14,9 +14,13 @@ use modular_bitfield::{
 	bitfield,
 };
 
+use crate::paging::layout::{
+	RECURSIVE_PAGE_DIRECTORY_ADDR,
+	RECURSIVE_PAGE_TABLES_ADDR,
+};
 use crate::paging::pmm::kmalloc;
 
-pub const PAGE_TABLES_ADDRESS: usize = 0xFFC00000;
+pub const PAGE_TABLES_ADDRESS: usize = RECURSIVE_PAGE_TABLES_ADDR as usize;
 
 /// Enables paging
 ///
@@ -216,7 +220,7 @@ impl PageDirectory {
 	///  - Paging must be turned on
 	///  - [PageDirectory::setup_directory_backdoor] must have been called
 	const unsafe fn backdoor_directory() -> &'static mut PageDirectory {
-		unsafe { &mut *(0xfffff000 as *mut PageDirectory) }
+		unsafe { &mut *(RECURSIVE_PAGE_DIRECTORY_ADDR as *mut PageDirectory) }
 	}
 
 	/// Creates a reference to a [PageTable] using a backdoor.
