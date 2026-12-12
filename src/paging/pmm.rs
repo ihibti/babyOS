@@ -6,6 +6,14 @@ pub static PHYSICAL_ALLOCATOR: IrqMutex<FrameAllocator> =
 pub(crate) const FRAME_SIZE: usize = 4096;
 pub(crate) const TOTAL_FRAMES: usize = 1_048_576; // 4GB / 4096
 const BITMAP_LENGTH: usize = TOTAL_FRAMES / 32; // 32,768 u32 blocks
+const MAX_PHYSICAL_ALLOCS: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct PhysicalAlloc {
+	start_frame: u32,
+	frame_count: u32,
+	requested_size: usize,
+}
 
 /// Summary of usable, allocated, and free 4 KiB physical page frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +66,40 @@ pub fn free_frame(physical_address: u32) {
 	PHYSICAL_ALLOCATOR.lock().deallocate_physical_frame(physical_address);
 }
 
+/// Allocates enough contiguous 4 KiB physical frames to hold `size` bytes.
+///
+/// Returns `None` if `size == 0`, the allocation table is full, or no contiguous run fits.
+pub fn kmalloc(size: usize) -> Option<u32> {
+	PHYSICAL_ALLOCATOR.lock().kmalloc(size)
+}
+
+/// Frees a physical allocation previously returned by [kmalloc].
+///
+/// Returns `false` if `physical_address` does not match an active allocation.
+pub fn kfree(physical_address: u32) -> bool {
+	PHYSICAL_ALLOCATOR.lock().kfree(physical_address)
+}
+
+/// Returns the requested size in bytes of an active [kmalloc] physical allocation.
+pub fn ksize(physical_address: u32) -> Option<usize> {
+	PHYSICAL_ALLOCATOR.lock().ksize(physical_address)
+}
+
+/// Adjusts the physical program break by `increment` bytes, returning the previous break.
+///
+/// Passing `0` queries the current break without modifying allocations.
+pub fn kbrk(increment: isize) -> Option<u32> {
+	PHYSICAL_ALLOCATOR.lock().kbrk(increment)
+}
+
 pub struct FrameAllocator {
 	/// 0 = free, 1 = used.
 	bitmap: [u32; BITMAP_LENGTH],
 	usable_frames: usize,
+	allocations: [Option<PhysicalAlloc>; MAX_PHYSICAL_ALLOCS],
+	brk_base: u32,
+	brk_current: u32,
+	brk_limit: u32,
 }
 
 impl FrameAllocator {
@@ -71,6 +109,132 @@ impl FrameAllocator {
 		Self {
 			bitmap: [u32::MAX; BITMAP_LENGTH],
 			usable_frames: 0,
+			allocations: [None; MAX_PHYSICAL_ALLOCS],
+			brk_base: 0,
+			brk_current: 0,
+			brk_limit: 0,
+		}
+	}
+
+	/// Configures the contiguous physical break window from the upper half of a usable region.
+	pub(crate) fn init_brk_region(&mut self, region_start: u32, region_end: u32) {
+		if region_end <= region_start {
+			return;
+		}
+		let mid = region_start + (region_end - region_start) / 2;
+		let frame_mask = FRAME_SIZE as u32 - 1;
+		let base = (mid.saturating_add(frame_mask)) & !frame_mask;
+		let limit = region_end & !frame_mask;
+
+		if base < limit {
+			self.brk_base = base;
+			self.brk_current = base;
+			self.brk_limit = limit;
+		}
+	}
+
+	/// Allocates contiguous physical frames for `size` bytes and records the allocation metadata.
+	pub fn kmalloc(&mut self, size: usize) -> Option<u32> {
+		if size == 0 {
+			return None;
+		}
+
+		let slot = self.allocations.iter().position(Option::is_none)?;
+		let frame_count = size.div_ceil(FRAME_SIZE);
+		let phys_addr = self.allocate_contiguous_frames(frame_count)?;
+
+		self.allocations[slot] = Some(PhysicalAlloc {
+			start_frame: phys_addr / FRAME_SIZE as u32,
+			frame_count: frame_count as u32,
+			requested_size: size,
+		});
+
+		Some(phys_addr)
+	}
+
+	/// Frees a tracked physical allocation and releases all of its backing frames.
+	pub fn kfree(&mut self, physical_address: u32) -> bool {
+		if !(physical_address as usize).is_multiple_of(FRAME_SIZE) {
+			return false;
+		}
+
+		let start_frame = physical_address / FRAME_SIZE as u32;
+		for slot in &mut self.allocations {
+			if let Some(alloc) = *slot
+				&& alloc.start_frame == start_frame
+			{
+				*slot = None;
+				self.deallocate_contiguous_frames(physical_address, alloc.frame_count as usize);
+				return true;
+			}
+		}
+
+		false
+	}
+
+	/// Returns the requested byte size of a tracked physical allocation.
+	pub fn ksize(&self, physical_address: u32) -> Option<usize> {
+		if !(physical_address as usize).is_multiple_of(FRAME_SIZE) {
+			return None;
+		}
+
+		let start_frame = physical_address / FRAME_SIZE as u32;
+		self.allocations
+			.iter()
+			.flatten()
+			.find(|alloc| alloc.start_frame == start_frame)
+			.map(|alloc| alloc.requested_size)
+	}
+
+	/// Moves the physical program break by `increment` bytes and returns the previous break.
+	pub fn kbrk(&mut self, increment: isize) -> Option<u32> {
+		if self.brk_base == 0 {
+			return None;
+		}
+
+		let old_brk = self.brk_current;
+		if increment == 0 {
+			return Some(old_brk);
+		}
+
+		let frame_size = FRAME_SIZE as u32;
+		if increment > 0 {
+			let delta = u32::try_from(increment).ok()?;
+			let new_brk = old_brk.checked_add(delta)?;
+			if new_brk > self.brk_limit {
+				return None;
+			}
+
+			let old_end_frame = old_brk.div_ceil(frame_size);
+			let new_end_frame = new_brk.div_ceil(frame_size);
+
+			for frame in old_end_frame..new_end_frame {
+				if self.is_frame_used(frame) {
+					return None;
+				}
+			}
+			for frame in old_end_frame..new_end_frame {
+				self.set_frame_used(frame);
+			}
+
+			self.brk_current = new_brk;
+			Some(old_brk)
+		} else {
+			let delta = u32::try_from(increment.unsigned_abs()).ok()?;
+			let new_brk = old_brk.checked_sub(delta)?;
+			if new_brk < self.brk_base {
+				return None;
+			}
+
+			let old_end_frame = old_brk.div_ceil(frame_size);
+			let new_end_frame = new_brk.div_ceil(frame_size);
+
+			for frame in new_end_frame..old_end_frame {
+				self.set_frame_free(frame);
+			}
+
+			self.brk_current = new_brk;
+			Some(old_brk)
 		}
 	}
 

@@ -66,6 +66,14 @@ use self::pmm::{
 	PHYSICAL_ALLOCATOR,
 	alloc_frame,
 };
+pub use self::pmm::{
+	PhysicalMemoryStats,
+	kbrk,
+	kfree,
+	kmalloc,
+	ksize,
+	physical_memory_stats,
+};
 
 // kernel start and end addresses from link.ld (tools/build/link.ld)
 unsafe extern "C" {
@@ -92,6 +100,7 @@ pub fn init_physical_memory(mb_info: &MultibootInfo) {
 
 	let mut current_addr = mb_info.mmap_addr;
 	let end_addr = mb_info.mmap_addr + mb_info.mmap_length;
+	let mut largest_region: (u32, u32) = (0, 0);
 
 	// iterate over the memory map to know which addresses are usable (free)
 	while current_addr < end_addr {
@@ -103,6 +112,10 @@ pub fn init_physical_memory(mb_info: &MultibootInfo) {
 			let start = entry.base_addr_low;
 			let end = start.saturating_add(entry.length_low);
 			allocator.free_region(start, end);
+
+			if end.saturating_sub(start) > largest_region.1.saturating_sub(largest_region.0) {
+				largest_region = (start, end);
+			}
 		}
 
 		// entry.size doesn't count itself, so we add it (u32 = 4 bytes)
@@ -120,6 +133,10 @@ pub fn init_physical_memory(mb_info: &MultibootInfo) {
 
 	// reserve the hardware memory space (VGA, BIOS, etc...)
 	allocator.reserve_region(0x0, 0x100000);
+
+	// Place the physical break inside the largest usable region above the kernel image.
+	let brk_start = largest_region.0.max(kernel_end_address as u32);
+	allocator.init_brk_region(brk_start, largest_region.1);
 }
 
 /// Initializes the virtual memory.
