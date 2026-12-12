@@ -1,4 +1,4 @@
-use crate::idt::entry::IdtEntry;
+use crate::gdt::entry::GdtEntry;
 use crate::idt::{
 	IDT,
 	InterruptStackFrame,
@@ -33,7 +33,7 @@ pub fn register_error_code_interrupt(
 
 /// register the `handler` [InterruptHandler] for the `interrupt` [Interrupt] into the [IDT]
 pub fn register_interrupt_handler(interrupt: Interrupt, handler: InterruptHandler) {
-	const CODE_SEGMENT_OFFSET: u16 = core::mem::size_of::<IdtEntry>() as u16;
+	const CODE_SEGMENT_OFFSET: u16 = core::mem::size_of::<GdtEntry>() as u16;
 
 	unsafe {
 		IDT[interrupt as usize].set_handler_fn(handler.address(), CODE_SEGMENT_OFFSET);
