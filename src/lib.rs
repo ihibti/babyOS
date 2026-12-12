@@ -38,7 +38,14 @@ use crate::paging::{
 pub use crate::paging::{
 	MemoryRights,
 	MemorySpace,
+	PageEntryFlags,
+	PageInfo,
+	create_page,
+	free_page,
+	get_page,
 	layout as memory_layout,
+	set_page_flags,
+	translate_vaddr,
 };
 pub use crate::shell::shell_loop;
 pub use crate::vga::_print;

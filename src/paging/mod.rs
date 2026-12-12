@@ -61,9 +61,12 @@ pub use self::multiboot::{
 	GRUB_MULTIBOOT_MAGIC,
 	MultibootInfo,
 };
+pub use self::page_directory::{
+	PageEntryFlags,
+	PageInfo,
+};
 use self::page_directory::{
 	PageDirectory,
-	PageEntryFlags,
 	PageTable,
 };
 use self::pmm::{PHYSICAL_ALLOCATOR, kmalloc, FRAME_SIZE};
@@ -162,4 +165,45 @@ pub unsafe fn init_virtual_memory() -> u32 {
 	directory.setup_directory_backdoor();
 
 	directory_phys_address
+}
+
+/// Allocates a zeroed 4 KiB physical frame and maps it at `virtual_addr` with `rights`.
+///
+/// # Safety
+///  - Paging must be enabled via [enable_paging](page_directory::enable_paging)
+pub unsafe fn create_page(virtual_addr: u32, rights: MemoryRights) -> Option<PageInfo> {
+	unsafe { PageDirectory::create_page(virtual_addr, rights) }
+}
+
+/// Returns the [PageInfo] for `virtual_addr` if that page is currently mapped.
+///
+/// # Safety
+///  - Paging must be enabled via [enable_paging](page_directory::enable_paging)
+pub unsafe fn get_page(virtual_addr: u32) -> Option<PageInfo> {
+	unsafe { PageDirectory::get_page(virtual_addr) }
+}
+
+/// Updates the access rights of an already-mapped page.
+///
+/// # Safety
+///  - Paging must be enabled via [enable_paging](page_directory::enable_paging)
+pub unsafe fn set_page_flags(virtual_addr: u32, rights: MemoryRights) -> bool {
+	unsafe { PageDirectory::set_page_flags(virtual_addr, rights) }
+}
+
+/// Unmaps `virtual_addr` and frees its backing physical frame.
+///
+/// # Safety
+///  - Paging must be enabled via [enable_paging](page_directory::enable_paging)
+///  - No live references may point into the freed page
+pub unsafe fn free_page(virtual_addr: u32) -> Option<u32> {
+	unsafe { PageDirectory::free_page(virtual_addr) }
+}
+
+/// Translates a mapped `virtual_addr` into its exact physical address.
+///
+/// # Safety
+///  - Paging must be enabled via [enable_paging](page_directory::enable_paging)
+pub unsafe fn translate_vaddr(virtual_addr: u32) -> Option<u32> {
+	unsafe { PageDirectory::translate(virtual_addr) }
 }

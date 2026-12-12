@@ -14,13 +14,52 @@ use modular_bitfield::{
 	bitfield,
 };
 
+use crate::idt::interrupts::without_interrupts;
 use crate::paging::layout::{
+	IDENTITY_MAP_END,
+	MemoryRights,
 	RECURSIVE_PAGE_DIRECTORY_ADDR,
 	RECURSIVE_PAGE_TABLES_ADDR,
+	align_page_down,
+	is_page_aligned,
+	is_recursive_address,
+	is_user_address,
 };
-use crate::paging::pmm::kmalloc;
+use crate::paging::pmm::{
+	FRAME_SIZE,
+	kfree,
+	kmalloc,
+};
 
 pub const PAGE_TABLES_ADDRESS: usize = RECURSIVE_PAGE_TABLES_ADDR as usize;
+
+/// Snapshot of a mapped 4 KiB virtual page and its hardware flags.
+#[derive(Debug, Clone, Copy)]
+pub struct PageInfo {
+	/// Page-aligned virtual address.
+	pub virtual_addr: u32,
+	/// Page-aligned physical frame address.
+	pub physical_addr: u32,
+	/// Hardware page table entry flags.
+	pub flags: PageEntryFlags,
+}
+
+impl PageInfo {
+	/// Returns `true` if the page is present in physical memory.
+	pub fn is_present(self) -> bool {
+		self.flags.is_present()
+	}
+
+	/// Returns `true` if the page is writable.
+	pub fn is_writable(self) -> bool {
+		self.flags.is_writable()
+	}
+
+	/// Returns `true` if Ring 3 user space may access this page.
+	pub fn is_user_space(self) -> bool {
+		self.flags.is_user_space()
+	}
+}
 
 /// Enables paging
 ///
@@ -86,57 +125,227 @@ impl PageDirectory {
 		is_user_space: bool,
 		is_writable: bool,
 	) {
-		// cut the virtual address in the following way:
-		//  - 10 first bits: directory offset
-		//  - 10 middle bits: table offset
-		//  - 12 last bits: page offset (used by the CPU)
-		let dir_offset = (virtual_addr >> 22) as usize; // Top 10 bits
-		let table_offset = ((virtual_addr >> 12) & 0x3ff) as usize; // Middle 10 bits
+		without_interrupts(|| {
+			// Split the 32-bit virtual address: 10-bit directory | 10-bit table | 12-bit offset
+			let dir_offset = (virtual_addr >> 22) as usize;
+			let table_offset = ((virtual_addr >> 12) & 0x3ff) as usize;
+			debug_assert!(dir_offset < 1023, "cannot map inside recursive page directory window");
 
-		let directory = unsafe { Self::backdoor_directory() };
+			let directory = unsafe { Self::backdoor_directory() };
 
-		// if there is no table at dir_offset, create one
-		if !directory[dir_offset].flags().is_present() {
-			unsafe { directory.allocate_table_at(dir_offset) };
-		}
+			if !directory[dir_offset].flags().is_present() {
+				unsafe { directory.allocate_table_at(dir_offset) };
+			}
 
-		let backdoor_table = unsafe { directory.get_page_table(dir_offset) };
+			let backdoor_table = unsafe { directory.get_page_table(dir_offset) };
 
-		let flags = PageEntryFlags::new()
-			.with_is_present(true)
-			.with_is_user_space(is_user_space)
-			.with_is_writable(is_writable);
+			let flags = PageEntryFlags::new()
+				.with_is_present(true)
+				.with_is_user_space(is_user_space)
+				.with_is_writable(is_writable);
 
-		backdoor_table[table_offset].set(physical_addr, flags);
+			backdoor_table[table_offset].set(physical_addr, flags);
 
-		// invlpg (Invalidate Page) tells the CPU we changed the mapping for this virtual address
-		unsafe {
-			asm!("invlpg [{}]", in(reg) virtual_addr);
-		}
+			unsafe {
+				asm!("invlpg [{}]", in(reg) virtual_addr);
+			}
+		});
 	}
 
-	/// # Safety:
+	/// Unmaps `virtual_addr` and reclaims its [PageTable] frame if the table becomes empty.
+	///
+	/// # Safety
 	///  - Paging must be turned on
 	///  - `setup_directory_backdoor` must have been called
 	pub(crate) unsafe fn unmap_page(virtual_addr: u32) -> Option<u32> {
-		let dir_offset = (virtual_addr >> 22) as usize; // Top 10 bits
-		let table_offset = ((virtual_addr >> 12) & 0x3ff) as usize; // Middle 10 bits
+		without_interrupts(|| {
+			let dir_offset = (virtual_addr >> 22) as usize;
+			let table_offset = ((virtual_addr >> 12) & 0x3ff) as usize;
 
-		let directory = unsafe { Self::backdoor_directory() };
+			if dir_offset >= 1023 {
+				return None;
+			}
 
-		if !directory[dir_offset].flags().is_present() {
+			let directory = unsafe { Self::backdoor_directory() };
+
+			if !directory[dir_offset].flags().is_present() {
+				return None;
+			}
+
+			let backdoor_table = unsafe { directory.get_page_table(dir_offset) };
+			if !backdoor_table[table_offset].flags().is_present() {
+				return None;
+			}
+
+			let physical_addr = backdoor_table[table_offset].physical_addr();
+			backdoor_table[table_offset].clear();
+
+			unsafe { asm!("invlpg [{}]", in(reg) virtual_addr) };
+
+			// Reclaim empty non-identity page tables so unmapping does not leak frames.
+			if dir_offset != 0 && backdoor_table.is_empty() {
+				let table_phys = directory[dir_offset].physical_addr();
+				directory[dir_offset].clear();
+
+				let table_vaddr = PAGE_TABLES_ADDRESS + (dir_offset * FRAME_SIZE);
+				unsafe { asm!("invlpg [{}]", in(reg) table_vaddr) };
+
+				kfree(table_phys);
+			}
+
+			Some(physical_addr)
+		})
+	}
+
+	/// Returns the [PageInfo] describing the mapping for `virtual_addr`, if present.
+	///
+	/// # Safety
+	///  - Paging must be turned on
+	///  - `setup_directory_backdoor` must have been called
+	pub unsafe fn get_page(virtual_addr: u32) -> Option<PageInfo> {
+		let page_vaddr = align_page_down(virtual_addr);
+		let dir_offset = (page_vaddr >> 22) as usize;
+		let table_offset = ((page_vaddr >> 12) & 0x3ff) as usize;
+
+		if dir_offset >= 1023 {
 			return None;
 		}
 
-		let backdoor_table = unsafe { directory.get_page_table(dir_offset) };
-		let physical_addr = backdoor_table[table_offset].physical_addr();
+		without_interrupts(|| {
+			let directory = unsafe { Self::backdoor_directory() };
+			if !directory[dir_offset].flags().is_present() {
+				return None;
+			}
 
-		backdoor_table[table_offset].clear();
+			let table = unsafe { directory.get_page_table(dir_offset) };
+			let entry = table[table_offset];
+			if !entry.flags().is_present() {
+				return None;
+			}
 
-		// invlpg (Invalidate Page) tells the CPU we changed the mapping for this virtual address
-		unsafe { asm!("invlpg [{}]", in(reg) virtual_addr) };
+			Some(PageInfo {
+				virtual_addr: page_vaddr,
+				physical_addr: entry.physical_addr(),
+				flags: entry.flags(),
+			})
+		})
+	}
 
-		Some(physical_addr)
+	/// Translates a mapped `virtual_addr` to its physical address, preserving the page offset.
+	///
+	/// # Safety
+	///  - Paging must be turned on
+	///  - `setup_directory_backdoor` must have been called
+	pub unsafe fn translate(virtual_addr: u32) -> Option<u32> {
+		let info = unsafe { Self::get_page(virtual_addr)? };
+		Some(info.physical_addr + (virtual_addr & 0xfff))
+	}
+
+	/// Allocates a zeroed 4 KiB physical frame and maps it at `virtual_addr` with `rights`.
+	///
+	/// Returns `None` if `virtual_addr` is not page-aligned, targets the identity-mapped or
+	/// recursive window, requests user rights in kernel space, is already mapped, or if physical
+	/// memory is exhausted.
+	///
+	/// # Safety
+	///  - Paging must be turned on
+	///  - `setup_directory_backdoor` must have been called
+	pub unsafe fn create_page(virtual_addr: u32, rights: MemoryRights) -> Option<PageInfo> {
+		if !is_page_aligned(virtual_addr)
+			|| virtual_addr < IDENTITY_MAP_END
+			|| is_recursive_address(virtual_addr)
+		{
+			return None;
+		}
+
+		if rights.user_accessible && !is_user_address(virtual_addr) {
+			return None;
+		}
+
+		without_interrupts(|| {
+			if unsafe { Self::get_page(virtual_addr) }.is_some() {
+				return None;
+			}
+
+			let phys_addr = kmalloc()?;
+
+			// Map writable while zeroing so initialization remains safe if CR0.WP is enabled.
+			unsafe {
+				Self::map_page(virtual_addr, phys_addr, rights.user_accessible, true);
+				core::ptr::write_bytes(virtual_addr as *mut u8, 0, FRAME_SIZE);
+			}
+
+			if !rights.writable {
+				unsafe { Self::set_page_flags(virtual_addr, rights) };
+			}
+
+			unsafe { Self::get_page(virtual_addr) }
+		})
+	}
+
+	/// Updates the read/write and privilege flags of an existing mapped page.
+	///
+	/// Returns `false` if the page is not mapped or if `rights` requests user access on a kernel
+	/// address.
+	///
+	/// # Safety
+	///  - Paging must be turned on
+	///  - `setup_directory_backdoor` must have been called
+	pub unsafe fn set_page_flags(virtual_addr: u32, rights: MemoryRights) -> bool {
+		let page_vaddr = align_page_down(virtual_addr);
+		if is_recursive_address(page_vaddr)
+			|| (rights.user_accessible && !is_user_address(page_vaddr))
+		{
+			return false;
+		}
+
+		let dir_offset = (page_vaddr >> 22) as usize;
+		let table_offset = ((page_vaddr >> 12) & 0x3ff) as usize;
+
+		without_interrupts(|| {
+			let directory = unsafe { Self::backdoor_directory() };
+			if !directory[dir_offset].flags().is_present() {
+				return false;
+			}
+
+			let table = unsafe { directory.get_page_table(dir_offset) };
+			if !table[table_offset].flags().is_present() {
+				return false;
+			}
+
+			let phys_addr = table[table_offset].physical_addr();
+			let flags = PageEntryFlags::new()
+				.with_is_present(true)
+				.with_is_writable(rights.writable)
+				.with_is_user_space(rights.user_accessible);
+
+			table[table_offset].set(phys_addr, flags);
+			unsafe { asm!("invlpg [{}]", in(reg) page_vaddr) };
+			true
+		})
+	}
+
+	/// Unmaps `virtual_addr` and returns its physical frame to the physical memory manager.
+	///
+	/// Refuses unaligned, identity-mapped, or recursive addresses.
+	///
+	/// # Safety
+	///  - Paging must be turned on
+	///  - `setup_directory_backdoor` must have been called
+	///  - Callers must ensure no live references point into the freed page
+	pub unsafe fn free_page(virtual_addr: u32) -> Option<u32> {
+		if !is_page_aligned(virtual_addr)
+			|| virtual_addr < IDENTITY_MAP_END
+			|| is_recursive_address(virtual_addr)
+		{
+			return None;
+		}
+
+		without_interrupts(|| {
+			let phys_addr = unsafe { Self::unmap_page(virtual_addr)? };
+			kfree(phys_addr);
+			Some(phys_addr)
+		})
 	}
 
 	/// Allocate a [PageTable] and set a pointer to it at `backdoor_directory()[dir_index]`
@@ -163,6 +372,7 @@ impl PageDirectory {
 		// So we're using a backdoor trick to get its virtual address (cf. `get_page_table()` doc)
 		let backdoored_table = unsafe { self.get_page_table(dir_index) };
 		unsafe {
+			asm!("invlpg [{}]", in(reg) backdoored_table as *const PageTable);
 			core::ptr::write_bytes(backdoored_table as *mut PageTable, 0, 1);
 		};
 	}
@@ -273,6 +483,11 @@ impl PageTable {
 			physical_page_pointers: [PagePointer::zeroed(); 1024],
 		}
 	}
+
+	/// Returns `true` when no entry in this page table is marked present.
+	pub fn is_empty(&self) -> bool {
+		self.physical_page_pointers.iter().all(|entry| !entry.flags().is_present())
+	}
 }
 
 impl Index<usize> for PageTable {
@@ -349,8 +564,9 @@ pub struct RawPageEntry {
 	physical_address: B20,
 }
 
+/// Hardware flag bits in a 32-bit x86 page directory or page table entry.
 #[bitfield(bits = 12)]
-#[derive(Specifier)]
+#[derive(Specifier, Debug, Clone, Copy)]
 pub struct PageEntryFlags {
 	/// Must be 1 for the [PagePointer] to be valid
 	pub is_present: bool,
