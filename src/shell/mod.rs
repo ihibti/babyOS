@@ -1,6 +1,15 @@
+mod memory_debug;
+
 use core::arch::asm;
 use core::str;
 
+use self::memory_debug::{
+	hexdump,
+	inspect_page,
+	parse_usize,
+	print_meminfo,
+	run_memtest,
+};
 use crate::gdt::dump::dump_kernel_stack;
 use crate::shared::{
 	IrqMutex,
@@ -70,7 +79,7 @@ static COMMAND_LINE: IrqMutex<CommandLine> = IrqMutex::new(CommandLine::new());
 
 /// Runs an interactive command interpreter loop.
 ///
-/// Available commands are `stack`, `halt`, `reboot`, and `clear`.
+/// Use `help` inside the shell to list all available commands.
 pub fn shell_loop() -> ! {
 	let mut line_buf = [0u8; VGA_BUFFER_WIDTH];
 
@@ -82,13 +91,44 @@ pub fn shell_loop() -> ! {
 			continue;
 		};
 
-		let Ok(cmd) = str::from_utf8(&line_buf[..len]) else {
+		let Ok(line) = str::from_utf8(&line_buf[..len]) else {
 			println!("Invalid UTF-8 command");
 			continue;
 		};
 
-		match cmd.trim() {
+		let mut parts = line.split_whitespace();
+		let Some(cmd) = parts.next() else {
+			continue;
+		};
+
+		match cmd {
+			"help" => print_help(),
 			"stack" => dump_kernel_stack(),
+			"meminfo" => print_meminfo(),
+			"memtest" => run_memtest(),
+
+			"page" => match parts.next().and_then(parse_usize) {
+				Some(addr) => inspect_page(addr as u32),
+				None => println!("Usage: page <addr> (e.g. page 0xb8000)"),
+			},
+
+			"hexdump" => {
+				let Some(addr) = parts.next().and_then(parse_usize) else {
+					println!("Usage: hexdump <addr> [len] (e.g. hexdump 0x100000 64)");
+					continue;
+				};
+				let len = match parts.next() {
+					Some(tok) => match parse_usize(tok) {
+						Some(n) => Some(n),
+						None => {
+							println!("Invalid length: {tok}");
+							continue;
+						}
+					},
+					None => None,
+				};
+				hexdump(addr, len);
+			}
 
 			"halt" => {
 				println!("System halted");
@@ -103,10 +143,20 @@ pub fn shell_loop() -> ! {
 
 			"clear" => GLOBAL_VGA_SCREEN.lock().clear(),
 
-			"" => {}
-			other => println!("Unknown command: {other}"),
+			other => println!("Unknown command: {other} (type 'help')"),
 		}
 	}
+}
+
+fn print_help() {
+	println!("Commands:");
+	println!("  help                - show this help");
+	println!("  meminfo             - show paging registers and mapped page counts");
+	println!("  page <addr>         - translate virtual address and show page flags");
+	println!("  hexdump <addr> [n]  - dump mapped memory (default 64, max 256 bytes)");
+	println!("  memtest             - run live kernel heap allocation check");
+	println!("  stack               - dump kernel stack frame");
+	println!("  clear / halt / reboot");
 }
 
 /// Appends a character to the shared shell command buffer.
