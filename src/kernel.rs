@@ -7,16 +7,59 @@ use kernel::alloc::boxed::Box;
 use kernel::alloc::rc::Rc;
 use kernel::alloc::string::String;
 use kernel::alloc::vec::Vec;
-use kernel::println;
+use kernel::{
+	kbrk,
+	kfree,
+	kmalloc,
+	ksize,
+	physical_memory_stats,
+	println,
+};
 
 /// First rust function called by the link.ld file
 #[unsafe(no_mangle)]
 pub extern "C" fn _entrypoint(magic_number: u32, multiboot_info_ptr: u32) -> ! {
 	kernel::init(magic_number, multiboot_info_ptr);
 
+	test_physical_allocator();
 	test_heap_allocation();
 
 	kernel::shell_loop();
+}
+
+pub fn test_physical_allocator() {
+	let initial = physical_memory_stats();
+	assert!(initial.usable_frames > 0 && initial.free_frames > 16);
+
+	assert!(kmalloc(0).is_none());
+
+	let small = kmalloc(100).expect("kmalloc(100) failed");
+	let multi = kmalloc(10_000).expect("kmalloc(10_000) failed");
+	assert_ne!(small, multi);
+	assert_eq!(ksize(small), Some(100));
+	assert_eq!(ksize(multi), Some(10_000));
+	assert_eq!(ksize(small + 1), None);
+
+	// 1 frame for 100 bytes + 3 frames for 10_000 bytes = 4 frames consumed.
+	assert_eq!(physical_memory_stats().free_frames, initial.free_frames - 4);
+
+	assert!(kfree(small));
+	assert!(!kfree(small));
+	assert_eq!(ksize(small), None);
+	assert!(kfree(multi));
+	assert_eq!(physical_memory_stats().free_frames, initial.free_frames);
+
+	let brk0 = kbrk(0).expect("kbrk(0) failed");
+	assert_eq!(kbrk(8192), Some(brk0));
+	assert_eq!(kbrk(0), Some(brk0 + 8192));
+	assert_eq!(physical_memory_stats().free_frames, initial.free_frames - 2);
+
+	assert_eq!(kbrk(-8192), Some(brk0 + 8192));
+	assert_eq!(kbrk(0), Some(brk0));
+	assert!(kbrk(-1).is_none());
+	assert_eq!(physical_memory_stats().free_frames, initial.free_frames);
+
+	println!("[+] All physical allocator tests passed!");
 }
 
 pub fn test_heap_allocation() {
