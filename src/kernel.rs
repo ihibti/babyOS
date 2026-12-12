@@ -7,16 +7,34 @@ use kernel::alloc::boxed::Box;
 use kernel::alloc::rc::Rc;
 use kernel::alloc::string::String;
 use kernel::alloc::vec::Vec;
-use kernel::println;
+use kernel::{
+	CpuSnapshot,
+	kernel_oops,
+	non_fatal_panic_count,
+	println,
+};
 
 /// First rust function called by the link.ld file
 #[unsafe(no_mangle)]
 pub extern "C" fn _entrypoint(magic_number: u32, multiboot_info_ptr: u32) -> ! {
 	kernel::init(magic_number, multiboot_info_ptr);
 
+	test_panic_handling();
 	test_heap_allocation();
 
 	kernel::shell_loop();
+}
+
+pub fn test_panic_handling() {
+	let snapshot = CpuSnapshot::capture();
+	assert_ne!(snapshot.cr3, 0);
+	assert_ne!(snapshot.esp, 0);
+
+	let before = non_fatal_panic_count();
+	kernel_oops!("Simulated recoverable kernel warning (non-fatal panic test)");
+	assert_eq!(non_fatal_panic_count(), before + 1);
+
+	println!("[+] Non-fatal panic handling test passed!");
 }
 
 pub fn test_heap_allocation() {
