@@ -14,7 +14,7 @@ use modular_bitfield::{
 	bitfield,
 };
 
-use crate::paging::pmm::kmalloc;
+use crate::paging::pmm::alloc_frame;
 
 pub const PAGE_TABLES_ADDRESS: usize = 0xFFC00000;
 
@@ -142,7 +142,7 @@ impl PageDirectory {
 	///  - [PageDirectory::setup_directory_backdoor] must have been called
 	///  - `self` must have been created using [PageDirectory::backdoor_directory]
 	unsafe fn allocate_table_at(&mut self, dir_index: usize) {
-		let table_physical_address = kmalloc().expect("Out of memory");
+		let table_physical_address = alloc_frame().expect("Out of memory");
 
 		let flags = PageEntryFlags::new()
 			.with_is_present(true)

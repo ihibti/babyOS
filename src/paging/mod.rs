@@ -61,7 +61,11 @@ use self::page_directory::{
 	PageEntryFlags,
 	PageTable,
 };
-use self::pmm::{PHYSICAL_ALLOCATOR, kmalloc, FRAME_SIZE};
+use self::pmm::{
+	FRAME_SIZE,
+	PHYSICAL_ALLOCATOR,
+	alloc_frame,
+};
 
 // kernel start and end addresses from link.ld (tools/build/link.ld)
 unsafe extern "C" {
@@ -107,6 +111,8 @@ pub fn init_physical_memory(mb_info: &MultibootInfo) {
 		current_addr += entry.size + 4;
 	}
 
+	allocator.record_usable_frames();
+
 	// reserve the kernel memory space
 	let kernel_start_address = &raw const kernel_start;
 	let kernel_end_address = &raw const kernel_end;
@@ -130,14 +136,14 @@ pub fn init_physical_memory(mb_info: &MultibootInfo) {
 /// # Safety
 ///  - physical memory must be initialized
 pub unsafe fn init_virtual_memory() -> u32 {
-	let directory_phys_address = kmalloc().expect("Out of memory");
+	let directory_phys_address = alloc_frame().expect("Out of memory");
 	let directory = unsafe { &mut *(directory_phys_address as *mut PageDirectory) };
 
 	// clear the page frame
 	unsafe { core::ptr::write_bytes(directory_phys_address as *mut u8, 0, FRAME_SIZE) };
 
 	//  This table will cover the first 4MB of RAM
-	let table0_phys = kmalloc().expect("Out of memory");
+	let table0_phys = alloc_frame().expect("Out of memory");
 	let table0 = unsafe { &mut *(table0_phys as *mut PageTable) };
 
 	// fill table0 with physical addresses in the first 4MB

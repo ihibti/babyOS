@@ -9,7 +9,7 @@ use crate::allocator::linked_list::{
 use crate::paging::page_directory::PageDirectory;
 use crate::paging::pmm::{
 	FRAME_SIZE,
-	kmalloc,
+	alloc_frame,
 };
 use crate::shared::IrqMutex;
 
@@ -56,7 +56,7 @@ pub fn init_virtual_allocator() {
 	let num_frames = HEAP_SIZE / FRAME_SIZE;
 
 	for i in 0..num_frames {
-		let physical_frame_addr = kmalloc().expect("Out of memory");
+		let physical_frame_addr = alloc_frame().expect("Out of memory");
 		let current_vaddr = HEAP_START_ADDRESS + i * FRAME_SIZE;
 
 		// Safety:
