@@ -2,7 +2,10 @@ use core::arch::asm;
 use core::str;
 
 use crate::gdt::dump::dump_kernel_stack;
-use crate::shared::outb;
+use crate::shared::{
+	IrqMutex,
+	outb,
+};
 use crate::vga::{
 	GLOBAL_VGA_SCREEN,
 	VGA_BUFFER_WIDTH,
@@ -12,78 +15,103 @@ use crate::{
 	println,
 };
 
-static mut COMMAND_BUFFER: [u8; VGA_BUFFER_WIDTH] = [0; VGA_BUFFER_WIDTH];
-static mut COMMAND_LENGTH: usize = 0;
-static mut COMMAND_READY: bool = false;
-
-/// Runs an interactive command interpreter loop
-///
-/// available commands are stack, halt, reboot, and clear
-pub fn shell_loop() -> ! {
-	loop {
-		unsafe {
-			// freeze until next interrupt
-			asm!("hlt");
-
-			if !COMMAND_READY {
-				continue;
-			}
-
-			match str::from_utf8_unchecked(&COMMAND_BUFFER[0..COMMAND_LENGTH]) {
-				"stack" => dump_kernel_stack(),
-
-				"halt" => {
-					println!("System halted");
-					idt::interrupts::disable_hardware_interrupts();
-					asm!("hlt"); // freeze CPU
-				}
-
-				"reboot" => {
-					println!("Rebooting...");
-					outb(0x64, 0xfe); // magic trick :)
-				}
-
-				"clear" => GLOBAL_VGA_SCREEN.lock().clear(),
-
-				str if COMMAND_LENGTH > 0 => println!("Unknown command: {str}"),
-				_ => {}
-			}
-
-			reset_cmd_buffer();
-		}
-	}
+struct CommandLine {
+	buffer: [u8; VGA_BUFFER_WIDTH],
+	length: usize,
+	ready: bool,
 }
 
-/// Adds a character to [COMMAND_BUFFER]
-///
-/// handles backspaces and sets [COMMAND_READY] to `true` on a newline
-pub fn add_char_to_command_buffer(c: u8) {
-	// backspace
-	unsafe {
+impl CommandLine {
+	const fn new() -> Self {
+		Self {
+			buffer: [0; VGA_BUFFER_WIDTH],
+			length: 0,
+			ready: false,
+		}
+	}
+
+	fn push_char(&mut self, c: u8) {
 		match c {
 			b'\x08' => {
-				if COMMAND_LENGTH > 0 {
-					COMMAND_LENGTH -= 1;
-					COMMAND_BUFFER[COMMAND_LENGTH] = 0;
+				if self.length > 0 {
+					self.length -= 1;
+					self.buffer[self.length] = 0;
 				}
 			}
-
-			b'\n' => COMMAND_READY = true,
-
+			b'\n' => self.ready = true,
 			_ => {
-				if COMMAND_LENGTH >= VGA_BUFFER_WIDTH {
-					reset_cmd_buffer();
+				if self.length >= VGA_BUFFER_WIDTH {
+					self.reset();
 				}
-				COMMAND_BUFFER[COMMAND_LENGTH] = c;
-				COMMAND_LENGTH += 1;
+				self.buffer[self.length] = c;
+				self.length += 1;
 			}
+		}
+	}
+
+	/// Atomically copies a completed line into `out` and resets the shared buffer.
+	fn take_ready(&mut self, out: &mut [u8; VGA_BUFFER_WIDTH]) -> Option<usize> {
+		if !self.ready {
+			return None;
+		}
+		let len = self.length;
+		out[..len].copy_from_slice(&self.buffer[..len]);
+		self.reset();
+		Some(len)
+	}
+
+	fn reset(&mut self) {
+		self.length = 0;
+		self.ready = false;
+	}
+}
+
+static COMMAND_LINE: IrqMutex<CommandLine> = IrqMutex::new(CommandLine::new());
+
+/// Runs an interactive command interpreter loop.
+///
+/// Available commands are `stack`, `halt`, `reboot`, and `clear`.
+pub fn shell_loop() -> ! {
+	let mut line_buf = [0u8; VGA_BUFFER_WIDTH];
+
+	loop {
+		// Sleep until the next interrupt wakes the CPU.
+		unsafe { asm!("hlt") };
+
+		let Some(len) = COMMAND_LINE.lock().take_ready(&mut line_buf) else {
+			continue;
+		};
+
+		let Ok(cmd) = str::from_utf8(&line_buf[..len]) else {
+			println!("Invalid UTF-8 command");
+			continue;
+		};
+
+		match cmd.trim() {
+			"stack" => dump_kernel_stack(),
+
+			"halt" => {
+				println!("System halted");
+				idt::interrupts::disable_hardware_interrupts();
+				unsafe { asm!("hlt") };
+			}
+
+			"reboot" => {
+				println!("Rebooting...");
+				unsafe { outb(0x64, 0xfe) };
+			}
+
+			"clear" => GLOBAL_VGA_SCREEN.lock().clear(),
+
+			"" => {}
+			other => println!("Unknown command: {other}"),
 		}
 	}
 }
 
-fn reset_cmd_buffer() {
-	unsafe {
-		COMMAND_LENGTH = 0;
-		COMMAND_READY = false;
-	}
+/// Appends a character to the shared shell command buffer.
+///
+/// Handles backspaces and marks the line ready when `\n` is received.
+pub fn add_char_to_command_buffer(c: u8) {
+	COMMAND_LINE.lock().push_char(c);
 }

@@ -4,13 +4,31 @@ use crate::pic::{
 	send_end_of_interrupt,
 };
 use crate::print;
-use crate::shared::inb;
+use crate::shared::{
+	IrqMutex,
+	inb,
+};
 use crate::shell::add_char_to_command_buffer;
 
-static mut LSHIFT_PRESSED: bool = false;
-static mut RSHIFT_PRESSED: bool = false;
-static mut CAPS_LOCK_ON: bool = false;
-static mut IS_EXTENDED: bool = false;
+struct KeyboardState {
+	lshift_pressed: bool,
+	rshift_pressed: bool,
+	caps_lock_on: bool,
+	is_extended: bool,
+}
+
+impl KeyboardState {
+	const fn new() -> Self {
+		Self {
+			lshift_pressed: false,
+			rshift_pressed: false,
+			caps_lock_on: false,
+			is_extended: false,
+		}
+	}
+}
+
+static KEYBOARD_STATE: IrqMutex<KeyboardState> = IrqMutex::new(KeyboardState::new());
 
 /// Handles keyboard interrupts
 ///
@@ -114,40 +132,41 @@ const SCANCODE_TO_SHIFTED_CHAR: [char; 58] = [
 
 /// Returns true if the Left Shift key is pressed
 pub fn is_left_shift_pressed() -> bool {
-	unsafe { LSHIFT_PRESSED }
+	KEYBOARD_STATE.lock().lshift_pressed
 }
 
 /// Sets the Left Shift key pressed state to `new`
 pub fn set_left_shift_pressed(new: bool) {
-	unsafe { LSHIFT_PRESSED = new }
+	KEYBOARD_STATE.lock().lshift_pressed = new;
 }
 
 /// Returns true if the Right Shift key is pressed
 pub fn is_right_shift_pressed() -> bool {
-	unsafe { RSHIFT_PRESSED }
+	KEYBOARD_STATE.lock().rshift_pressed
 }
 
 /// Sets the Right Shift key pressed state to `new`
 pub fn set_right_shift_pressed(new: bool) {
-	unsafe { RSHIFT_PRESSED = new }
+	KEYBOARD_STATE.lock().rshift_pressed = new;
 }
 
 /// Returns true if the next scancode byte represents an extended key
 pub fn next_scancode_extended() -> bool {
-	unsafe { IS_EXTENDED }
+	KEYBOARD_STATE.lock().is_extended
 }
 
 /// Sets the extended key scancode state to `new`
 pub fn set_next_scancode_extended(new: bool) {
-	unsafe { IS_EXTENDED = new }
+	KEYBOARD_STATE.lock().is_extended = new;
 }
 
 /// Returns true if Caps Lock is enabled
 pub fn is_caps_lock_on() -> bool {
-	unsafe { CAPS_LOCK_ON }
+	KEYBOARD_STATE.lock().caps_lock_on
 }
 
 /// Toggles the state of Caps Lock
 pub fn toggle_caps_lock() {
-	unsafe { CAPS_LOCK_ON = !CAPS_LOCK_ON }
+	let mut state = KEYBOARD_STATE.lock();
+	state.caps_lock_on = !state.caps_lock_on;
 }
