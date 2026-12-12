@@ -35,6 +35,17 @@ impl<T> IrqMutex<T> {
 			interrupts_were_enabled,
 		}
 	}
+
+	/// Forcibly releases the underlying spinlock without restoring interrupt flags.
+	///
+	/// # Safety
+	///  - Must only be called when no other execution context can resume holding the guard (for
+	///    example, inside a fatal kernel panic path before halting the CPU).
+	pub unsafe fn force_unlock(&self) {
+		unsafe {
+			self.inner.force_unlock();
+		}
+	}
 }
 
 pub struct IrqMutexGuard<'a, T> {

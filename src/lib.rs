@@ -13,20 +13,17 @@ mod idt;
 mod keyboard;
 mod macros;
 mod paging;
+mod panic;
 mod pic;
 mod shared;
 mod shell;
 mod vga;
 
-use core::arch::asm;
 use core::panic::PanicInfo;
 
 use crate::allocator::init_virtual_allocator;
 pub use crate::gdt::dump::dump_kernel_stack;
-use crate::idt::interrupts::{
-	disable_hardware_interrupts,
-	enable_hardware_interrupts,
-};
+use crate::idt::interrupts::enable_hardware_interrupts;
 pub use crate::idt::interrupts::without_interrupts;
 use crate::paging::page_directory::enable_paging;
 use crate::paging::{
@@ -34,6 +31,12 @@ use crate::paging::{
 	MultibootInfo,
 	init_physical_memory,
 	init_virtual_memory,
+};
+pub use crate::panic::{
+	CpuSnapshot,
+	_fatal_panic,
+	_non_fatal_panic,
+	non_fatal_panic_count,
 };
 pub use crate::shell::shell_loop;
 pub use crate::vga::_print;
@@ -69,15 +72,8 @@ pub fn init(magic_number: u32, multiboot_info_ptr: u32) {
 	enable_hardware_interrupts();
 }
 
-/// Prints the panic info and enters an infinite loop
+/// Prints the panic info, CPU state, and stack dump, then halts the CPU.
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
-	println!("{info}");
-
-	loop {
-		disable_hardware_interrupts();
-		unsafe {
-			asm!("hlt");
-		}
-	}
+	panic::handle_rust_panic(info)
 }
